@@ -1,0 +1,191 @@
+PDU_BOOT.TXT
+
+This file records recent changes to the PDU BOOT rom program
+
+Updated:  7/20/2005
+
+Notes on Future Versions
+------------------------
+1)  Faster RAM tests and checksum tests.
+
+Version 1.04 - 4/04/2008
+------------------------
+PDU_BOOT_Loader, 1.04 - 4/04/08 (14:14:41 Apr  4 2008)
+Boot Cksum: CC7Ah  OK
+
+1)  Support new CPU Version
+Now the new eZ80AcclaimPlus! CPU chip is supported,
+by enabling the UART in the FIFO control register.
+See App Note: TN0051.
+Now 
+   UART0_FCTL = 0x06;
+Enables UART operations. 
+
+2)  Fix FLASH Load Bug
+A problem was fixed which sometimes cause erroneous
+CHECKSUM errors during HEX load into External FLASH.
+In flash_write(), add else statement to avoid 
+trying to write to internal flash once AT_Flash was
+written.   Note: problem only showed up when
+internal flash was "unlocked" and allowed the
+attempt to write to internal flash.
+
+3)  Add <CR> to Flash Checksum message
+Checksum error messages no longer are overrun
+with normal address messages.
+
+
+
+
+Version 1.03 - 7/20/2005
+------------------------
+PDU_BOOT_Loader, 1.03 - 7/20/05 (19:55:47 Jul 20 2005)
+Boot Cksum: B2B1h  OK
+
+1)  External FLASH Loader
+New commands were added to support loading an application into external
+FLASH memory of type AT49BV162A.
+
+The memory map is hardcoded for:
+    100000h-17FFFFh  (512K total)
+This can be expanded to the full 2MB range if needed, but to make the 
+checksum test runs fast, this reduced size is configured.
+
+New menu command is "F" which brings up a new menu:
+
+   AT FLASH Cmds,  1=Unlock, 2=Erase, 3=Cksum, 4=Lock, 5=ID:
+
+The loader still supports the internal flash application, but will give
+priority for autorun to the external application. 
+
+
+2)  NMI Jumps to Application
+
+The NMI jump vector at 000066h now jumps to the external flash application 
+at 100066h.   This is unconditional.
+
+Prevously the NMI was trapped in the bootrom and the applications could not use
+this interrupt.
+
+
+3)  Boot Modules now Include in Project
+
+The boot modules:
+   vectors24.asm
+   init_params_f91.asm
+   cstartup.asm
+
+Are now included in the project.   This was needed because the vectors24.asm file
+was modified to handle the NMI jump vector as noted above.   
+
+Now the linker configurations are setup accordingly.  Also the same linker directives 
+which previously were automatically included are now added as "Additional Linker 
+Directives".
+    /* additional user-defined directives */
+    CHANGE STRSECT is ROM
+
+    ORDER .RESET,.IVECTS,.STARTUP,CODE,DATA
+    COPY DATA ROM
+
+    DEFINE __low_romdata = copy base of DATA
+    DEFINE __low_data = base of DATA
+    DEFINE __len_data = length of DATA
+    DEFINE __low_bss = base of BSS
+    DEFINE __len_bss = length of BSS
+    DEFINE __stack = highaddr of RAM + 1
+    DEFINE __heaptop = highaddr of RAM
+    DEFINE __heapbot = top of RAM + 1
+    DEFINE __low_romcode = copy base of CODE
+    DEFINE __low_code = base of CODE
+    DEFINE __len_code = length of CODE
+    DEFINE __copy_code_to_ram = 0
+    /* end additional user-defined directives */
+
+
+4)  New Memory Dump command
+
+A new 'M' command was added which will dump any block of memory to the
+console as HEX BYTE values.
+
+5)  HEX Loader show total range and size
+
+After a hex file load is complete the address range and total byte count
+is displayed.   Note these values are reset by either FLASH erase command.
+This works for both internal and external flash.
+
+example:
+   Done
+   Addr Range:100000-1296CFh cnt:169639
+
+Note that the addr range does NOT include the checksums located in the
+last 2 bytes of the block.
+
+
+Version 1.02 - 7/15/2005
+------------------------
+PDU_BOOT_Loader, 1.02 - 7/15/05 (10:24:56 Jul 15 2005)
+Boot Cksum: C15Bh  OK
+Load file:  PDB_102.HEX
+
+1)  Setup for PPDU Board 
+
+This version is setup to run on the Proto PDU Board
+(168-96-055 Rev B), which is a derivation of the
+HUB (052) version.
+
+All code was ported from Hub Boot HBB V1.03, then 
+modified for PDU use, mostly removing the Pendant Comm
+mode which is unique to the hub and removing UART1
+routines.
+
+
+2)  INFO Page Menu
+
+Commands were added to support limited INFO page operations,
+including:
+   1: Edit
+   2: Erase
+   3: Checksum
+   4: Zero Fill
+
+
+
+Version 1.01 - 5/06/2005
+------------------------
+PDU_BOOT_Loader, 1.01 - 5/06/05 (13:18:34 May  6 2005)
+Boot Cksum: DDAEh
+
+This version is setup to run on Zilog Demo Board.
+
+Changes:
+1)  Modified for ZDS V4.9.1
+
+Set project include and lib paths to 4.9.1 directories.
+Restored Target Config chip selects.
+
+
+2)  Show progress dots ... during Erase
+
+The Erase command now prints a '.' every 16 blocks to 
+show progress.
+
+3)  Slowed LED Flash
+
+The LED modes are now a little more pronounced:
+   CKSUM Bad:  ON 10msec/OFF 240msec   1/4 second total
+   CKSUM OK:   ON 10msec/OFF 990msec   1 second total
+
+The ON time is now shorter.
+
+
+
+Version 1.00 - 4/15/2005
+------------------------
+PDU_BOOT_Loader, 1.00 - 4/15/05 (12:28:21 Apr 15 2005)
+Boot Cksum: C582h  OK
+
+Orignal Version.
+This version is setup to run on Zilog Demo Board.
+
+
+//

@@ -1,0 +1,1487 @@
+/*
+|========================================================================
+|
+|  ELCC.C -  E-stop & Lock Control
+|
+|  This is the "main" program for the ELCC:
+|    168-96-054
+|
+|
+|
+|  Created:  7/21/10   S. Taylor
+|
+|  Processor:
+|     SiLabs  C8051F580
+|               50mips, 128K Flash
+|
+|  Tools:
+|     Keil C-compiler, Cygnal IDE
+|
+|
+|  Processor Resource Usage:
+|    FLASH = 128K (64K used)
+|    XRAM = 8K (0000-1FFF)
+|    SYSCLK = 24.0Mhz internal Oscx2 (PLL) = 48.0Mhz normal
+|    UART0 = RS232 Debug
+|    UART1 = RS485 Link to Devices  (baudclk = Timer1)
+|    SPI = CPLD read/write
+|    I2C = not used
+|    Timer0 = 1.0msec periodic interrupt
+|    Timer1 = UART1 baudclk (RS-485 devices)
+|    Timer2 = not used
+|    Timer3 = not used
+|    Timer4 = not used
+|    PCA0 = 6Mhz clock out for CPLDs
+|    PCA1 = not used
+|    PCA2 = not used
+|    PCA3 = not used
+|    PCA4 = not used
+|    PCA5 = not used
+|    SYSCLK output = not used
+|    AIN0.0 = not used
+|    AIN0.1 = not used
+|    AIN0.2 = not used
+|    AIN0.3 = not used
+|    AIN0.4 = not used
+|    AIN0.5 = not used
+|    AIN0.6 = not used
+|    AIN0.7 = not used
+|    CP0 = not used
+|    CP1 = not used
+|    Simple I/O Pins:
+|         DIPSW (4)
+|         LEDS (2)
+|         RS485 Tranceiver RX/TX Enable (2)
+|         Power Control (4)
+|
+|
+|  ** Routines Included in this module **
+|   MAIN()  -  main processing loop
+|   INIT() - system initialization
+|   TIMER0_ISR()  -  Timer 0 interrupt service routine
+|   SHOW_VERS()  - print program version string on debug port
+|   SHOW_SERNO()  -  show unit serial number
+|   DELAY() -  delay 1msec x N
+|   ANALOG_INIT()  -  initialize Analog sub-systems
+|   ADC0_CONVERT()  -  initiate an ADC conversion and return result
+|   GET_BOARD_TEMP()  -  read board temp. ADC and convert to DegC
+|   CNV_BOARD_TEMP()  -  convert board temp. ADC to DegC
+|   SHUT_DOWN()  -   turn off everything
+|   SHOW_DEBUG_DATA() - show Debug data values
+|   DO_NEW_BTN() - process new button changes
+|   SHW_BTN() - show button state On/Off
+|   SYS_STATE_UPDATE() - manage SYSTEM State
+|   SYS_SET_STATE() - set new system state
+|   SHW_SYS_STATE() - print system state and name
+|   SYS_ESTOP_UPDATE() - manage system ESTOP
+|   SHW_SYS_ESTOP() - print system Estop state
+|   SYS_LOCK_CH_SET()  -  set System Lock channel
+|   SHW_SYS_LOCK() - print system LOCK state
+|   SHW_CH_LOCK() - print CH LOCK state
+|   LOCAL_MODE_SET() - set LOCAL/REMOTE mode
+|   SHW_LOCAL_MODE() - print LOCAL state
+|   SHW_CH() - print channel number
+|   TDS_UPDATE() - handle TDS updates
+|   TDS_LINK_SET() - set TDS Link state
+|   SHW_TDS_LINK() - show TDS Link status
+|   TDS_LOCK_SET() - set TDS LOCK state
+|   SHW_TDS_LOCK() - show TDS Lock status
+|   SYS_SET_FAULT() - set System Fault
+|   SHW_SYS_FAULT() - show System Fault
+|   CLEAR_FAULTS() - clear all system faults
+|   SET_TDS_RUN() - set TDS RUN state
+|   SHW_TDS_RUN() - show TDS Run command
+|   SHW_LOCK_STAT() - show system LOCK status
+|   SHW_RUN_ENABLE() - show RUN_ENABLE state
+|
+|=========================================================================
+*/
+
+#include <stdio.h>       // printf...
+#include <ctype.h>       // toupper...
+#include "compiler_defs.h"    // Compiler macros
+#include "C8051F580_defs.h"   // Register Defines
+
+#define ELCC_C             // We are inside ELCS.C
+#include "elcc.h"          // global defines
+#undef  ELCC_C
+
+#include "uart.h"     // UART.C routines
+#include "cfg.h"      // CFG routines
+#include "dib.h"      // DIB routines
+#include "can.h"      // CAN routines
+#include "svc.h"      // SVC routines
+
+
+//  *** Global Values ***
+bit  task_flg;     /* set every 10msec */
+
+extern bit db_show_flag;
+
+// *** Local Prototypes ***
+void init(void);
+void show_vers(void);
+void delay(int dly);
+WORD v24_cnv(BYTE adc);
+
+/*
+|-------------------------------------------
+|     MAIN  -  main processing loop
+|-------------------------------------------
+*/
+void main (void) {
+//     BYTE i;
+//    WORD w_temp;
+    static xdata BYTE task_num = 0;
+    static xdata BYTE task_cnt = 0;
+    static xdata BYTE qsec_scaler = 0;
+    static xdata BYTE old_dipsw = 0;
+    static xdata BYTE dipsw_cnt = 0;
+    BYTE btemp;
+
+    // System Initialization
+    init();
+
+
+    show_vers();
+    show_serno();
+    SFRPAGE = ACTIVE_PAGE;  /* Default SFR page (0) */
+    printf("\nRstSrc: %02bXh", rst_source);
+
+    sys_state = 99;  // force update
+    sys_set_state(SYS_INIT_ST);
+
+    // Leave all LED's on for 200msec
+    BLINK_LED_N = 0;  /* on */
+    STAT_LED_N = 0;    /* on */
+    delay(100);
+    BLINK_LED_N = 1;  /* off */
+    STAT_LED_N = 1;    /* off */
+
+    // Init tasks..
+    can_init();
+
+    dib_init();
+
+
+    // Lamps ON
+    cpu_ok_lamp = CPUOK_GRN;
+    pwr_lamp = PWR_BLU;
+
+    sys_estop = 1;
+    sys_lock = 1;
+    reset_flag = 1;
+    run_enable = 1;  // normal mode (cleared by debug 'R' cmd);
+
+    sys_set_flt(SYS_FLT_NONE, 0);
+
+    while(1){
+
+
+        // Timer Tasks
+        // These tasks run when triggered from the 1msec timer interrupt
+        //
+        // Most of the real activity is handled in the timer interrupts.
+        // Here we mostly just do housekeeping, including printouts which
+        // track activity.
+        //
+        if(task_flg){   /* every 1.0msec */
+            task_flg = 0;
+
+            sys_estop_update();  // monitor SYSTEM ESTOP
+
+            dib_update();  /* Update Device Interface Status */
+
+            can_update();  /* handle CAN RX/TX msgs */
+
+
+            // Handle TDS Lock Timeout
+            // If TDS hasn't sent UNLOCK cmd within timeout
+            // then force LOCK state
+            if(tds_lock_timer){
+                tds_lock_timer++;
+                if(tds_lock_timer >= config[CFG_TDS_LOCK_TMOUT]){
+                    printf("\nTDS Lock Timeout");
+                    tds_lock_req = TDS_LOCK_ON;
+                    if(local_mode == 0)   // only in remote mode
+                        tds_lock_set(tds_lock_req);
+                }
+            }
+
+
+            // Execute next task every 50msec.
+            // space out the tasks to minimize loading
+            task_cnt++;
+            if(task_cnt >= 10){
+                task_cnt = 0;
+                task_num++;
+                switch(task_num){
+                    case 1:
+                        sys_state_update();
+                        break;
+
+                    case 2:
+                        tds_update();
+                        break;
+
+                    case 3:
+                        // read and debounce DIPSW
+                        btemp = ~P4 & 0x0F;
+                        if(btemp != old_dipsw){
+                           dipsw_cnt = 5;
+                           old_dipsw = btemp;
+                        }
+                        else if(dipsw_cnt > 0){
+                           dipsw_cnt--;
+                        }
+                        else {
+                            if(dipsw != btemp){
+                                dipsw = btemp;
+                                printf("\nDIPSW: %bXh", dipsw);
+                            }
+                        }
+                        break;
+
+                    case 4:
+                        break;
+
+                    case 5:
+                        qsec_scaler++;
+                        if(qsec_scaler >= 5){  /* every 250msec */
+                            qsec_scaler = 0;
+                            BLINK_LED_N = !BLINK_LED_N;   // toggle LED on/off
+                        }   /* end 250msec tasks */
+
+                        task_num = 0;  /* repeat sequence */
+                        break;
+
+                } /* end switch(task) */
+            } /* endif 10msec task_cnt */
+
+        } /* end if(task) */
+
+        // Note: must run every loop to keep up with HEX records...
+        do_debug_menu();     /* Debug Menu */
+
+        /* Execute Software Reset if commanded */
+        /* (first wait for CAN TX to complete) */
+        if(sw_rst_flg){
+             do_sw_reset();  /* Reset Whole System */
+        }
+    }
+}
+
+
+/*
+|------------------------------------------------------------
+|   INIT() - system initialization
+|
+|   This routine is called once immediately after wakeup to
+|   initialize the processor and all required routines.
+|
+|   Note:  This routine is only executed once after a
+|          cold reset, which is rare.  In normal operation
+|          the unit runs on battery and enters sleep mode.
+|
+|------------------------------------------------------------
+*/
+void init(void){
+
+    SFRPAGE = ACTIVE_PAGE;  /* Default SFR page (0) */
+
+    // disable watchdog timer
+    PCA0MD &= ~0x40;     /* (0) disable watchdog timer */
+
+    rst_source = RSTSRC;  // (0) save inital reset cause
+
+    // Disable *all* interrupts
+    IE = 0x00;          /* (all) EA = 0 */
+    IP = 0x00;          /* (all) all low priority */
+    EIE1 = 0x00;        /* (all)  disable all extended interrupts */
+    EIP1 = 0x00;        /* (0, F) */
+    EIE2 = 0x00;        /* (all) */
+    EIP2 = 0x00;        /* (0, F) */
+
+    //  Enable VDD Monitor
+    VDM0CN = 0x80;    /* (0) VDMEN = 1 */
+
+    //  Select Voltage Regulator
+    REG0CN = 0x10;    /* Enable Regulator at 2.6V (high-required for flash prog) */
+
+    //  Enable VDD Monitor
+//    VDM0CN = 0x80;    /* VDMEN = 1, VDMLVL=0 Vrst-low=1.75V  */
+    VDM0CN = 0xA0;    /* VDMEN = 1, VDMLVL=1 Vrst-high=2.3V  */
+
+
+    P0MAT = 0xFF;     // (0) Match Reg not used
+    P0MASK = 0x00;    // (0) No Match pins enabled
+    P1MAT = 0xFF;     // (0) Match Reg not used
+    P1MASK = 0x00;    // (0) No Match pins enabled
+    P2MAT = 0xFF;     // (0) Match Reg not used
+    P2MASK = 0x00;    // (0) No Match pins enabled
+    P3MAT = 0xFF;     // (0) Match Reg not used
+    P3MASK = 0x00;    // (0) No Match pins enabled
+
+    SFRPAGE = CONFIG_PAGE;        //Port SFR's on Configuration page (0F)
+
+    //  Configure I/O pins
+    P0MDIN = 0xFE;    // (F) 0:Analog, 1:digital */
+    P0MDOUT = 0x5A;   // (F) 1:push-pull outputs, 0:open-drain/inputs
+    P0 = 0xFF;        // 1:output high (or input), 0:output low
+    P0SKIP = 0x01;    // (F) 1:skip, 0:don't skip */
+                      //              dig out hl skp
+                      // P0.7 [0x80] = 1   0   1  0  CAN_RX = input
+                      // P0.6 [0x40] = 1   1   1  0  CAN_TX = output
+                      // P0.5 [0x20] = 1   0   1  0  CRX0 = input
+                      // P0.4 [0x10] = 1   1   1  0  CTX0 = output
+                      // P0.3 [0x08] = 1   1   1  0  SDO = output
+                      // P0.2 [0x04] = 1   0   1  0  SDI = input
+                      // P0.1 [0x02] = 1   1   1  0  SCK = output
+                      // P0.0 [0x01] = 0   0   1  1  VREF = analog output
+
+
+    P1MDIN = 0xFF;    // (F) 0:Analog, 1:digital */
+    P1MDOUT = 0xED;   // (F) 1:push-pull outputs, 0:open-drain/inputs
+    P1 = 0x1F;        // 1:output high (or input), 0:output low
+    P1SKIP = 0xE2;    // (F) 1:skip, 0:don't skip */
+                      //              dig out hl skp
+                      // P1.7 [0x80] = 1   1   0  1  DIB_BLIP
+                      // P1.6 [0x40] = 1   1   0  1  MAIN_BLIP
+                      // P1.5 [0x20] = 1   1   0  1  UART_BLIP
+                      // P1.4 [0x10] = 1   0   1  0  RX_485 (Input)
+                      // P1.3 [0x08] = 1   1   1  0  TX_485 (Output)
+                      // P1.2 [0x04] = 1   1   1  0  SYSCLK (CEX0 Output)
+                      // P1.1 [0x02] = 1   0   1  1  NC
+                      // P1.0 [0x01] = 1   1   1  0  NSS (Output)
+
+    P2MDIN = 0x3F;    // (F) 0:Analog, 1:digital */
+    P2MDOUT = 0x0C;   // (F) 1:push-pull outputs, 0:open-drain/inputs
+    P2 = 0xF3;        // 1:output high (or input), 0:output low
+    P2SKIP = 0xFF;    // (F) 1:skip, 0:don't skip */
+                      //              dig out hl skp
+                      // P2.7 [0x80] = 0   0   1  1  24V_MON (Analog In)
+                      // P2.6 [0x40] = 0   0   1  1  24VSW_MON (Analog In)
+                      // P2.5 [0x20] = 1   0   1  1  NC
+                      // P2.4 [0x10] = 1   0   1  1  NC
+                      // P2.3 [0x08] = 1   1   0  1  PWR_ENB_01 (Output)
+                      // P2.2 [0x04] = 1   1   0  1  RX_EN (Output)
+                      // P2.1 [0x02] = 1   0   1  1  SYS_ES_STAT (Input)
+                      // P2.0 [0x01] = 1   0   1  1  PWR_ENB_09 (Input)
+
+
+    P3MDIN = 0xFF;    // (F) 0:Analog, 1:digital */
+    P3MDOUT = 0x07;   // (F) 1:push-pull outputs, 0:open-drain/inputs
+    P3 = 0xFB;        // 1:output high (or input), 0:output low
+    P3SKIP = 0xFF;    // (F) 1:skip, 0:don't skip */
+                      //              dig out hl skp
+                      // P3.7 [0x80] = 1   0   1  1  P3_7 spare
+                      // P3.6 [0x40] = 1   0   1  1  P3_6 spare
+                      // P3.5 [0x20] = 1   0   1  1  P3_5 spare
+                      // P3.4 [0x10] = 1   0   1  1  P3_4 spare
+                      // P3.3 [0x08] = 1   0   1  1  P3_3 spare
+                      // P3.2 [0x04] = 1   1   0  1  TMR_ISR_BLIP
+                      // P3.1 [0x02] = 1   1   1  1  LED_2_N (STAT)
+                      // P3.0 [0x01] = 1   1   1  1  LED_1_N (BLINK)
+
+    P4MDOUT = 0xF0;   // (F) 1:push-pull outputs, 0:open-drain/inputs
+    P4 = 0x0F;        // 1:output high (or input), 0:output low
+                      //              out hl
+                      // P4.7 [0x80] = 1   0   P4_7 spare
+                      // P4.6 [0x40] = 1   0   P4_6 spare
+                      // P4.5 [0x20] = 1   0   P4_5 spare
+                      // P4.4 [0x10] = 1   0   P4_4 spare
+                      // P4.3 [0x08] = 0   1   DIPSW4 Input
+                      // P4.2 [0x04] = 0   1   DIPSW3 Input
+                      // P4.1 [0x02] = 0   1   DIPSW2 Input
+                      // P4.0 [0x01] = 0   1   DIPSW1 Input
+
+
+    //   Setup SPI between MCU and CPLDs.
+    //   Setup before XBAR to enable NSS pin
+    SFRPAGE = ACTIVE_PAGE;   // SPI page (0)
+    SPI0CN  = 0x0F;   // (0) SPI enabled in 4-wire Single-Master Mode, (NSSMD1=1)
+    SPI0CFG = 0x47;   // (0) NSS_pin/=HIGH (NSSMD0=1) and SCK_pin=LOW when idle.
+                      // (0) SDI is sampled on SCK's 1st edge (rising edge).
+    SPI0CKR = 11;     // (0) SCK rate is 1.0MHz = (SYSCLK/2)/(SPI0CKR+1) = 12MHz/12
+//  SPI0CKR = 0x07;   // (0) SCK rate is 1.5MHz = (SYSCLK/2)/(SPI0CKR+1) = 12MHz/8
+//  SPI0CKR = 0x02;   // (0) SCK rate is 4.0MHz = (SYSCLK/2)/(SPI0CKR+1) = 12MHz/3
+//  SPI0CKR = 0x01;   // (0) SCK rate is 6.0MHz = (SYSCLK/2)/(SPI0CKR+1) = 12MHz/2
+
+
+    SFRPAGE = CONFIG_PAGE;        //Port SFR's on Configuration page (0F)
+
+
+    /*
+    |      XBR0.7 = CP1AE, 0=disable Async CP1
+    |      XBR0.6 = CP1E, 0=disable CP1
+    |      XBR0.5 = CP0AE, 0=disable Async CP0
+    |      XBR0.4 = CP0E, 0=Disable CP0
+    |      XBR0.3 = SMB0E, 0=Disable SMB
+    |      XBR0.2 = SPIOE, 1=Enable SPI
+    |      XBR0.1 = CAN0E, 1=Enable CAN
+    |      XBR0.0 = URT0E, 1=Enable UART0
+    */
+    XBR0 = 0x07;     /* (F)  */
+
+    /*
+    |      XBR1.7 = T1E, 0=disable T1
+    |      XBR1.6 = T0E, 0=disable T0
+    |      XBR1.5 = ECIE, 0 =disable PCA0 External counter input
+    |      XBR1.4 = PCA0ME.2, 0    000=CEX0, CEX1, CEX2, CEX3, CEX4 disabled
+    |      XBR1.3 = PCA0ME.1, 0    001=CEX0 enabled
+    |      XBR1.2 = PCA0ME.0, 1
+    |      XBR1.1 = SYSCKE, 0=disable SYSCLK output
+    |      XBR1.0 = reserved, 0
+    */
+    XBR1 = 0x04;     /* (F)  */
+//    XBR1 = 0x02;     /* (F)  */
+
+
+    /*
+    |      XBR3.7 = T5EXE, 0=Disable T5EX
+    |      XBR3.6 = T5EX, 0=Disable T5E
+    |      XBR3.5 = T4EXE, 0=Disable T4EX
+    |      XBR3.4 = T4EX, 0=Disable T4E
+    |      XBR3.3 = ECI1E, 0=disable Ext Counter Input
+    |      XBR3.2 = PCA1ME.2, 0 000=No PCA1 I/O
+    |      XBR3.1 = PCA1ME.1, 0
+    |      XBR3.0 = PCA1ME.0, 0
+    */
+    XBR3 = 0x00;     /* (F)   */
+
+    /*
+    |      XBR2.7 = WEAKPUD, 0=enable weak pullups
+    |      XBR2.6 = XBARE, 1=Enable Crossbar
+    |      XBR2.5 = reserved, 0
+    |      XBR2.4 = reserved, 0
+    |      XBR2.3 = CP2AE, 0=Disable Comparator 2 Async
+    |      XBR2.2 = CP2E, 0=Disable Comparator 2
+    |      XBR2.1 = URT1E, 1=Enable UART1
+    |      XBR2.0 = LIN0E, 0 = disable LIN
+    */
+    XBR2 = 0x42;     /* (F) enable: crossbar, weak pullups  */
+
+
+    // scope sync pattern..
+    BLINK_LED_N = 0;    // Blink LAMP ON
+    BLINK_LED_N = 1;    // Blink LAMP OFF
+    BLINK_LED_N = 0;    // Blink LAMP ON
+    BLINK_LED_N = 1;    // Blink LAMP OFF
+
+    /*
+     |  Setup for internal oscillator for:
+     |
+     |   Up till now we have been running on internal 24.0Mhz/128 oscillator.
+     |   We'll switch to full 24.0mhz mode
+     */
+    CLKSEL = 0x00;     // (F) stay with internal oscillator
+    OSCICN = 0xC7;     // (F) Use Internal Osc / 1  (24.0mhz)
+    OSCXCN = 0x00;     // (F) External OSC disabled
+    CLKMUL = 0x00;     // (F) Clock multiplier disabled
+
+    /*
+     |  Setup Time Based Interrupt using Timer0:
+     |    Timer 0 in 16-bit mode 1, runs on clk=sysclk/4
+     |    Must overflow every 1.0msec =>  counts 1.0msec*sysclk/4 times
+     |
+     |    reload = 65536-[(24.0E6/4)*1.0e-3] = 65536-6000 = 59536
+     */
+    CKCON = 0x09; // (all) Timer1.clk=sysclk, timer0.clk=prescaled_clk=sysclk/4
+
+    TMOD = 0x21;  // (all) Timer1=8-bit autoreload (mode2)
+                  // Timer0=16-bit timer (mode1)
+    TL0 = TH0 = 0xFF;  // (all) immediate reload
+    TR0 = 1;      // TCON.4 (all) start timer 0
+    ET0 = 1;      // IE.1 (all) Enable Timer 0 Interrupt
+
+    dipsw = (~P4) & 0x0F;  // (all) - used by uart_init()
+
+    PCA0PWM = 0x00;     // (F) pwm modes not used
+
+    uart0_init();       /* setup UART0 and Timer1 for communcations */
+    cfg_init();
+
+    SFRPAGE = ACTIVE_PAGE;  /* Default SFR page (0) */
+
+    TB80 = 0;        /* SCON0.3 (0) UART0 & TIMER0 IRQ's sent to Our APP ISR's */
+
+
+    // Setup CEX0 to generate a 12mhz clock for use by the CPLD's
+    // SYSCLK/4 = 24.0 / 2 = 12.0mhz
+    //
+    PCA0MD = 0x08;      // (0) WDG off, SYSCLK/1, no IRQ
+//    PCA0CPH0 = 2;       // (0) 24Mhz/4 = 6.0Mhz
+    PCA0CPH0 = 1;       // (0) 24Mhz/2 = 12.0Mhz
+    PCA0CPM0 = 0x46;    // (0) ECOM=40, TOG=04, PWM=02: CEX0=square wave freq output
+    PCA0CPM1 = 0;       // (0) CEX1 Disabled
+    PCA0CPM2 = 0;       // (0) CEX2 Disabled
+    PCA0CPM3 = 0;       // (0) CEX3 Disabled
+    PCA0CPM4 = 0;       // (0) CEX4 Disabled
+    PCA0CPM5 = 0;       // (0) CEX5 Disabled
+    PCA0CN = 0x40;     // (0) Run
+
+    RSTSRC = 0x02;   /* (0) Enable VDD monitor RESET source */
+
+    EA = 1;  // Run Interrupts
+
+
+
+
+
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|  TIMER0_ISR()  -  Timer 0 interrupt service routine
+|
+|  This routine is called every 1.0 msec as a result of Timer0 overflow.
+|
+|  1msec reload = 65536-[(24.0E6/4)*1.0e-3] = 65536-6000=59536
+|-------------------------------------------------------------------------
+*/
+#define  TIMER0_RELOAD  59536
+void Timer0_ISR (void) interrupt 1
+{
+//    static BYTE  cnt;
+
+    TMR_ISR_BLIP = 1;   /* blip */
+    // Note: SFR page is automatically set to TIMER0 page
+    TR0 = 0;    /* stop timer 0 */
+    TH0 = HIGHBYTE(TIMER0_RELOAD);
+    TL0 = LOWBYTE(TIMER0_RELOAD);
+    TR0 = 1;   /* start timer 0 */
+
+    task_flg = 1;
+    timer++;   /* global tick timer */
+
+    // DIB Task timeout timer
+    if(dib_timer)
+       dib_timer--;
+
+
+    // Handle CAN timer tasks..
+    can_tmr_task();
+
+    TMR_ISR_BLIP = 0;   /* blip */
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHOW_VERS()  - print program version string on debug port
+|--------------------------------------------------------------------------
+*/
+void show_vers(void)
+{
+    /* Show version string in format of
+     |   "Version Name, 1.23 3/15/02 - Mar 15 08:19:50 2002"
+     |   where Version Name and version #'s are defined
+     |   in project.h file.
+     */
+    printf("\n\n%s, %bd.%02bd - %bd/%02bd/%02bd",
+        Version_Name,
+        Version_Major,
+        Version_Minor,
+        Version_Month,
+        Version_Day,
+        Version_Year);
+    printf(" (%s %s)",
+        __TIME__,
+        __DATE__);
+    printf("\nBootVers, V%bd.%02bd",
+        LOWBYTE(*bootVersion),   // Major
+        HIGHBYTE(*bootVersion)  // Minor
+        );
+
+}
+
+/*
+|-----------------------------------------------
+|   SHOW_SERNO()  -  show unit serial number
+|-----------------------------------------------
+*/
+void show_serno(void)
+{
+    printf("\nELCS Serial Number: %u", config[CFG_SERNO]);
+}
+
+
+
+/*
+|---------------------------------------
+|   DELAY() -  delay 1msec x N
+|---------------------------------------
+*/
+void delay(int dly)
+{
+    int stime;
+
+    stime = timer;
+    while(timer - stime < dly){ };
+}
+
+
+
+/*
+|---------------------------------------------------------------
+|  ANALOG_INIT()  -  initialize Analog sub-systems
+|
+|  ADC0 - 12-bit ADC
+|  ADC2 -  8-bit ADC (not used)
+|  DAC0/1 - DAC outputs (not used)
+|  REF0 - Analog reference
+|  CMP0 - Comparators
+|---------------------------------------------------------------
+*/
+#if 0
+void analog_init(void){
+
+    SFRPAGE = ADC0_PAGE;   /* 0 */
+    REF0CN = 0x07;   /* use internal VREF, enable Temp sensor */
+
+
+    /* 12-bit ADC0 */
+    ADC0CF = 0x20;   /* use SYSCLK/5 (2.45mhz), PGA gain = 1 */
+    ADC0CN = 0xC0;   /* ADC0 enabled, LP tracking mode, manual start, right justify */
+
+    AMX0CF = 0x00;   /* all single-ended inputs */
+    AMX0SL = 0x0F;   /* select MUX ch: 15 = temp sensor */
+
+
+    /* Comparators
+     | Not currentely used - change later when used...
+     */
+    SFRPAGE = CPT0_PAGE;   /* 1 */
+    CPT0CN = 0x00;   /* CP0 disabled */
+    SFRPAGE = CPT1_PAGE;   /* 2 */
+    CPT1CN = 0x00;   /* CP1 disabled */
+
+}
+#endif
+
+#if 0  // not currently used
+
+/*
+|-----------------------------------------------------------------------
+|   ADC0_CONVERT()  -  initiate an ADC conversion and return result
+|
+|   This routine will initiate a conversion using ADC0, then
+|   wait for and return the 12-bit result.
+|
+|   These channels are available:
+|     0 =
+|     1 =
+|     2 =
+|     3 =
+|     4 =
+|     5 =
+|     6 =
+|     7 =
+|     8 = On-chip Temp Sensor
+|
+|   Result is returned as 16-bit unsigned value, left justified.
+|
+|------------------------------------------------------------------
+*/
+WORD  adc0_convert(BYTE ch)
+{
+    WORD  tick;
+
+//    BLIP_TP13 = 1;   /* blip */
+    SFRPAGE = ADC0_PAGE;   /* 0 */
+
+    AMX0SL = ch;    /* select MUX channel */
+    AD0INT = 0;
+    AD0BUSY = 1;    /* start conversion */
+    tick = 0x8000;
+    while(!AD0INT){
+        tick--;
+        if(tick == 0){
+            if(adc0_fault == 0){
+//                printf("\nADC0 Timeout.");
+                adc0_fault = 1;
+            }
+            return(0);
+        }
+    };
+    adc0_fault = 0;
+//    BLIP_TP13 = 0;   /* blip */
+    return(ADC0);   /* return 16-bit value */
+
+}
+
+
+/*
+|-------------------------------------------------------------------
+|   GET_BOARD_TEMP()  -  read board temp. ADC and convert to DegC
+|
+|   Use built in die temperature sensor on Cygnal 8051C040 to
+|   determine board temperature.
+|
+|   Temp (degC) ~= ((adc-1319)*843)/4096
+|
+|   Note: Equation is derived from data sheet description, based
+|         on Vref = 2.41v.
+|
+|-------------------------------------------------------------------
+*/
+BYTE get_board_temp(void)
+{
+    int itemp;
+
+    /* convert ADC channel - store result for debug */
+    itemp = adc0_val[ADC0_BTEMP] = adc0_convert(ADC0_BTEMP);
+
+    return(cnv_board_temp(itemp));
+}
+
+/*
+|-------------------------------------------------------------------
+|   CNV_BOARD_TEMP()  -  convert board temp. ADC to DegC
+|
+|   Convert ADC reading for built in temperature sensor into
+|   Degree C value.
+|
+|   Temp (degC) ~= ((adc-1319)*843)/4096
+|
+|   Note: Equation is derived from data sheet description, based
+|         on Vref = 2.41v.
+|
+|-------------------------------------------------------------------
+*/
+BYTE cnv_board_temp(WORD adc)
+{
+    int temp;
+
+    #define  BTEMP_SCALE   843
+    #define  BTEMP_OFFS   1319
+
+    /* convert to Deg C */
+    temp = ((long)(adc - 1319) * 843L) >> 12;
+    if(temp < 0)
+        return(0);
+    else
+        return((BYTE)temp);
+}
+#endif  // not used ANALOG routines
+
+/*
+|-------------------------------------------------------------------------
+|  SHUT_DOWN()  -   turn off everything
+|
+|  This routine will turn off or disable anything needed to ensure
+|  a stable condition.  Typically it is used just prior to reset or
+|  system shutdown.
+|--------------------------------------------------------------------------
+*/
+void shut_down(void)  /* turn everything off */
+{
+    /* add critical POWER down logic here */
+
+
+    // Disable Timer 0
+    ET0 = 0;      // Disable Timer 0 Interrupt
+    TR0 = 0;      // stop timer 0
+    task_flg = 0;
+
+    BLINK_LED_N = 1;    // OFF
+    STAT_LED_N = 1;    // OFF
+    // Add TX/RX enables
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHOW_DEBUG_DATA() - show Debug data values
+|
+|   Called from 'A' command
+|--------------------------------------------------------------------------
+*/
+void show_debug_data(void)
+{
+    printf("\n*** Debug Data ***");
+    printf("\ntimer:%5u  DIPSW:%bXh", timer, dipsw);
+//    printf("\ntx0_in:%u tx0_out:%u rx0_in:%u rx0_out:%u",
+//        tx0_in, tx0_out, rx0_in, rx0_out);
+    shw_sys_state();
+    shw_sys_flt();
+    shw_sys_estop();
+    shw_sys_lock();
+    shw_local_mode();
+    shw_tds_link();
+    shw_tds_lock();
+    shw_tds_run();
+
+    printf("\n\n");
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   DO_NEW_BTN() - process new button changes
+|
+|   This routine is called whenever a button state has changed.
+|-------------------------------------------------------------------------
+*/
+void do_new_btn(BYTE btn)
+{
+
+    if((BYTE)config[CFG_DB_PRT] & DBPRT_NEW_08)
+        shw_btn(btn);  // Show new state
+
+    if(btn < TDS_CH_BTN){   // 0-15: CH1-CH16
+       // toggle ENABLE if in LOCAL mode
+       if(ds_btn_st[btn]    // button pressed
+           && local_mode){  // local mode
+           dib_lock_enable_set(btn, !dib_stat[btn].lock_enable);   // toggle enable
+       }
+    }
+    // Note: TDS button (16) is not used
+
+    else if(btn == LOCAL_BTN){  // 17: local/remote toggle switch
+        // set LOCAL mode
+        local_mode_set(ds_btn_st[btn]);
+    }
+
+}
+
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_BTN() - show button state On/Off
+|-------------------------------------------------------------------------
+*/
+void shw_btn(BYTE btn){
+    printf("\nDS_Btn");
+    shw_ch(btn);
+    shw_onoff(ds_btn_st[btn]);
+}
+
+
+
+/*
+|-------------------------------------------------------------------------
+|   SYS_STATE_UPDATE() - manage SYSTEM State
+|
+|   This routine is called periodically from the main loop to
+|   manage the system state.  (every 50ms)
+|
+|   These states are defined:
+|     SYS_INIT_ST     0    System is initializing - not ready
+|
+|     SYS_SVC_ST      1    Service Mode - Allow devices to be re-configured
+|                          and software loaded.
+|
+|     SYS_SETUP_ST    2    System is initialization complete - waiting
+|                          for all devices to attach, as defined by
+|                          configuration, or commanded here by TDS.
+|
+|     SYS_RUN_ST      3    All devices match the configuration.
+|                          OK to RUN.
+|
+|
+|-------------------------------------------------------------------------
+*/
+void sys_state_update(void)
+{
+    BYTE ch;
+    BYTE stat;
+//    BYTE cfg_adr;
+
+    switch(sys_state){
+        case SYS_INIT_ST:
+            // Wait until NC wakes up
+            if(can_nc1_ok){
+                dib_clear_all();  // clear all devices to NONE
+                clear_faults();
+                sys_config_valid = 0;
+                reset_flag = 1;
+                sys_set_state(SYS_SETUP_ST);
+                stat_lamp = STAT_OFF;    // INIT MODE
+                sys_ready = RDY_NRDY;    // not ready
+            }
+            break;
+
+        case SYS_SVC_ST:
+            sys_config_valid = 0;
+            if(sys_svc_mode){
+                svc_update();
+            }
+            else {  // when service is done - return and re-init all
+                sys_set_state(SYS_INIT_ST);
+            }
+            stat_lamp = STAT_OFF;    // SVC MODE 
+            sys_ready = RDY_NRDY;   // not ready
+            break;
+
+        case SYS_SETUP_ST:
+            // wait for all devices to be initialized and ready
+            //        dib_stat[dib_ch].cfg_valid = 1;
+            stat = 1;
+            for(ch=0; ch<NUM_DIB_CH; ch++){
+                if(dib_port_cfg[ch].cfg_id != 0){  // Device Required
+                    if(dib_stat[ch].cfg_valid == 0){
+                        stat = 0;
+                        break;
+                    }
+                }
+            }
+            sys_config_valid = stat;   // report valid to TDS
+
+            // Set SYS_READY state 
+            // Optionally enter RUN state
+            // Once System enteres RUN state, then all DIB's will leave
+            //    Standby state and enter their run states (Lock, estop etc)
+            if( (sys_config_valid)   // all devices have valid config
+             && (sys_fault_code == SYS_FLT_NONE ) ){ //  no fault
+                sys_ready = RDY_RUN_OK;   // ready for RUN mode
+                if((local_mode)           // front panel mode
+                   || (tds_run_cmd))      // tds mode
+                    sys_set_state(SYS_RUN_ST);  // enter RUN mode
+            }
+            else {
+                sys_ready = RDY_NRDY;  // not ready
+            }
+
+            // STAT lamp flashed until config is valid
+            if(sys_config_valid)
+                stat_lamp = STAT_ORG;    // SETUP MODE 
+            else
+                stat_lamp = STAT_FL_ORG;    // SETUP MODE 
+            break;
+
+        case SYS_RUN_ST:
+            if(sys_fault_code != SYS_FLT_NONE){  // fault
+                sys_set_state(SYS_SETUP_ST);
+            }
+
+            else if((local_mode == 0)  // Remote Mode
+              && (!tds_run_cmd)) { // Setup Mode
+                sys_set_state(SYS_SETUP_ST);  // SETUP mode
+            }
+
+            stat_lamp = STAT_BLU;   // RUN MODE
+
+            // Tell TDS about our readiness
+            if(dib_all_clear){
+                if(local_mode){  // local front panel mode
+                    sys_ready = RDY_LOCAL_RUN;      // on
+                }
+                else {  // Remote Mode
+                    if(tds_lock == TDS_LOCK_OFF)
+                        sys_ready = RDY_REMOTE_RUN;  // Remote Run Mode
+                    else
+                        sys_ready = RDY_SWLOCK_OK;   // need SW UNLOCK
+                }
+            }
+            else {
+                sys_ready = RDY_DEV_STOP;      // one or more DIB's are not ready
+            }
+
+            break;
+
+    }
+}
+
+
+
+
+/*
+|-------------------------------------------------------------------------
+|  SYS_SET_STATE() - set new system state
+|-------------------------------------------------------------------------
+*/
+void sys_set_state(BYTE st)
+{
+    if(st > NUM_SYSST)
+        st = SYS_BAD_ST;
+
+
+    
+
+    if(sys_state != st){
+        sys_state = st;
+        shw_sys_state();
+        can_ec1_flag = 1;  // send immediate EC1
+    }
+
+
+    // cancel TDS RUN cmd 
+    if(st != SYS_RUN_ST){
+        if(tds_run_cmd)
+            set_tds_run(0);  // RUN off
+    }
+
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_SYS_STATE() - print system state and name
+|-------------------------------------------------------------------------
+*/
+void shw_sys_state(void)
+{
+    BYTE st;
+
+    st = sys_state;
+    if(st > NUM_SYSST)
+        st = SYS_BAD_ST;
+    printf("\nSysSt: %bu-%s", sys_state, sysst_nam[st]);
+}
+
+/*
+|-------------------------------------------------------------------------
+|   SYS_ESTOP_UPDATE() - manage system ESTOP
+|
+|   This routine is called periodically from the main loop to
+|   manage the system E-Stop.
+|
+|
+|
+|-------------------------------------------------------------------------
+*/
+void sys_estop_update(void)
+{
+    BYTE new_es;
+    static BYTE xdata old_es;
+    static BYTE xdata es_cnt;
+
+    // Read and debounce System Estop status
+    if(SYS_ES_STAT)  // input port pin, 1=Stop, 0=Run
+        new_es = 1;
+    else
+        new_es = 0;
+
+    // Fast off->on
+    if(new_es && !old_es){
+        sys_estop = 1;
+        shw_sys_estop();
+    }
+    // Slow on->off
+    else if(!new_es && old_es){
+        es_cnt = 5;
+    }
+    else if(es_cnt > 0){
+        es_cnt--;
+    }
+    else {
+        if(sys_estop != new_es){
+            sys_estop = new_es;
+            shw_sys_estop();
+        }
+    }
+    old_es = new_es;
+
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_SYS_ESTOP() - print system Estop state
+|-------------------------------------------------------------------------
+*/
+void shw_sys_estop(void)
+{
+    printf("\nSysEStop: ");
+    shw_onoff(sys_estop);
+}
+
+/*
+|-------------------------------------------------------------------------
+|   SYS_LOCK_CH_SET()  -  set System Lock channel
+|
+|   This routine is called repeatedly by each of the lock sources to
+|   SET or CLEAR a lock condition.    Each state check, this routine
+|   is called by each DIB channel and also the TDS.
+|
+|   If any channel is locked, then SYS_LOCK is asserted
+|   If not in RUN state, then SYS_LOCK is asserted
+|   If ALL channels are unlocked, then SYS_LOCK is cleared
+|-------------------------------------------------------------------------
+*/
+void sys_lock_ch_set(
+    BYTE ch,     // 0-15:DevCh, 16:TDS_Ch
+    BYTE lock    // 0:Unlock, 1:lock
+    )
+{
+    BYTE i;
+    BYTE chk_lock;
+
+    if(ch >= NUM_LOCK_CH)
+        return;
+
+    if(lock)
+        lock = 1;  // force boolean
+
+    if(sys_lock_ch[ch] != lock){
+        sys_lock_ch[ch] = lock;
+        if((BYTE)config[CFG_DB_PRT] & DBPRT_NEW_08)
+            shw_lock_ch(ch);
+    }
+
+
+    if((lock)    // now at least one source is LOCKED
+      || (sys_state != SYS_RUN_ST)) {  // must be in RUN state for SYS_UNLOCK
+        if(sys_lock == 0){
+            sys_lock = 1;
+            shw_sys_lock();
+            // send EC1?
+            STAT_LED_N = 1;    
+        }
+    }
+    else {  // just unlocked one channel - maybe all are now unlocked?
+        // search for any lock
+        chk_lock = 0;
+        for(i=0; i<NUM_LOCK_CH; i++){
+            chk_lock |= sys_lock_ch[i];  // any non-zero
+        }
+
+        // if all clear - clear System Lock
+        if(sys_lock && !chk_lock){
+            sys_lock = 0;
+            shw_sys_lock();
+            // send EC1?
+            STAT_LED_N = 0;    
+
+        }
+    }
+
+}
+
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_SYS_LOCK() - print system LOCK state
+|-------------------------------------------------------------------------
+*/
+void shw_sys_lock(void)
+{
+    printf("\nSysLock: ");
+    shw_onoff(sys_lock);
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_CH_LOCK() - print CH LOCK state
+|-------------------------------------------------------------------------
+*/
+void shw_lock_ch(BYTE ch)
+{
+    printf("\nLockCh");
+    shw_ch(ch);
+    shw_onoff(sys_lock_ch[ch]);
+}
+
+/*
+|-------------------------------------------------------------------------
+|   LOCAL_MODE_SET() - set LOCAL/REMOTE mode
+|
+|   This routine is called upon a change of state of the Local/Remote
+|   front panel switch.   It will setup the mode and lock enables.
+|-------------------------------------------------------------------------
+*/
+void local_mode_set(BYTE loc)
+{
+    BYTE i;
+
+    if(loc)
+        loc = 1;
+    if(loc != local_mode){
+        local_mode = loc;
+        shw_local_mode();
+
+        // On entry to LOCAL mode - Bypass TDS SW Lock
+        if(local_mode){
+            // retain the current lock enables from Remote Mode
+
+            // disable TDS lock enable
+            tds_lock_set(TDS_LOCK_NONE);   
+
+            // Attempt to clear any remaining faults
+            clear_faults();
+        }
+        else {  // return to REMOTE mode
+            // restore last setup TDS enables
+            for(i=0; i<16; i++)
+                dib_lock_enable_set(i, dib_stat[i].rem_lock_enable);
+            tds_lock_set(tds_lock_req);   // return to TDS cmd
+        }
+
+    }
+}
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_LOCAL_MODE() - print LOCAL state
+|-------------------------------------------------------------------------
+*/
+void shw_local_mode(void)
+{
+    printf("\nLocal:");
+    shw_onoff(local_mode);
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_CH() - print channel number
+|-------------------------------------------------------------------------
+*/
+void shw_ch(BYTE ch)
+{
+    printf("[%2bu]:", ch+1);
+}
+
+/*
+|-------------------------------------------------------------------------
+|   TDS_UPDATE() - handle TDS updates
+|
+|   This routine is called periodically from the main loop to
+|   manage TDS related status items.
+|-------------------------------------------------------------------------
+*/
+void tds_update(void)
+{
+    // nothing to do just yet..
+}
+
+/*
+|-------------------------------------------------------------------------
+|   TDS_LINK_SET() - set TDS Link state
+|
+|    0 = TDS_LINK_NONE - NoNetwork connection (LED OFF)
+|    1 = TDS_LINK_LISTEN - Server Listening (LED ORG)
+|    2 = TDS_LINK_CONN - Connected (LED BLU)
+|    3 = TDS_LINK_FAULT - Fault (LED Flashing ORG)
+|-------------------------------------------------------------------------
+*/
+void tds_link_set(BYTE link){
+
+    if(link != tds_link){
+        if(link > TDS_LINK_FAULT)
+            link = TDS_LINK_FAULT;
+        tds_link = link;
+
+
+        if(link != TDS_LINK_CONN){
+             // make sure SW LOCK and RUN are disabled
+             if(tds_run_cmd){
+                 set_tds_run(0);  // RUN off
+             }
+             if(tds_lock == TDS_LOCK_OFF){
+                 tds_lock_set(TDS_LOCK_ON);
+             }
+             dib_set_enables(0xFFFF);  // force all lock enables SET
+
+        }
+
+        can_ec1_flag = 1;  // send immediate EC1
+
+        if((BYTE)config[CFG_DB_PRT] & DBPRT_NEW_08)
+            shw_tds_link();
+    }
+}
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_TDS_LINK() - show TDS Link status
+|-------------------------------------------------------------------------
+*/
+void shw_tds_link(void)
+{
+    printf("\ntds_link: %bu-%s", tds_link, tds_link_nam[tds_link]);
+}
+
+/*
+|-------------------------------------------------------------------------
+|   TDS_LOCK_SET() - set TDS LOCK state
+|
+|   This routine is called by the CAN handler whenever the
+|   TDS sends a new Lock on/off cmd and also when
+|   entering and exiting Local Mode.
+|
+|     TDS_LOCK_NONE      0   // Local mode - disable TDS Lock
+|     TDS_LOCK_ON        1   // Lock ON
+|     TDS_LOCK_OFF       2   // Lock OFF
+|-------------------------------------------------------------------------
+*/
+void tds_lock_set(BYTE lock_req){
+
+    if(lock_req != tds_lock){
+        if(lock_req > TDS_LOCK_OFF)
+            lock_req = TDS_LOCK_OFF;  // enforce legal value
+//        tds_lock_req = lock_req;   // save
+
+        tds_lock = lock_req;
+        if(lock_req == TDS_LOCK_NONE){
+            // In local mode - disable TDS Lock completely
+            sys_lock_ch_set(TDS_LOCK_CH, 0);  // UNLOCK
+            tds_lock_timer = 0;  // stop timeout timer
+        }
+        else if(lock_req == TDS_LOCK_ON) {
+            sys_lock_ch_set(TDS_LOCK_CH, 1);  // LOCK
+            tds_lock_timer = 0;  // stop timeout timer
+        }
+        else {
+            sys_lock_ch_set(TDS_LOCK_CH, 0);  // UNLOCK
+            tds_lock_timer = 1;  // restart timeout timer
+        }
+
+        can_ec1_flag = 1;  // send immediate EC1
+
+
+        if((BYTE)config[CFG_DB_PRT] & DBPRT_NEW_08)
+            shw_tds_lock();
+    }
+    else if(lock_req == TDS_LOCK_OFF){
+        // Lock is already OFF
+        // reset timeout timer
+        tds_lock_timer = 1;  // restart timeout timer
+    }
+}
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_TDS_LOCK() - show TDS Lock status
+|-------------------------------------------------------------------------
+*/
+void shw_tds_lock(void)
+{
+    printf("\ntds_lock: %bu-%s", tds_lock, tds_lock_nam[tds_lock]);
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SYS_SET_FAULT() - set System Fault
+|-------------------------------------------------------------------------
+*/
+void sys_set_flt(BYTE new_fault, int fault_val)
+{
+    if(new_fault > SYS_FLT_UNKNOWN)
+        new_fault = SYS_FLT_UNKNOWN;
+
+
+    // Latch only first declared fault
+    if( (new_fault && (sys_fault_code == SYS_FLT_NONE))
+    // Clear fault when requested
+    || ((new_fault == SYS_FLT_NONE) && (sys_fault_code != SYS_FLT_NONE)) ){
+        sys_fault_code = new_fault;
+        sys_fault_val = fault_val;
+
+        // New Fault triggers immediate CAN status message
+        can_ec1_flag = 1;
+
+
+        // Any System Fault - Flash CPU_OK lamp RED
+        if(sys_fault_code)
+            cpu_ok_lamp = CPUOK_FL_RED;
+        else
+            cpu_ok_lamp = CPUOK_GRN;  // else OK
+
+
+//        if((BYTE)config[CFG_DB_PRT] & DBPRT_NEW_08) {
+            shw_sys_flt();
+//        }
+    }
+}
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_SYS_FAULT() - show System Fault
+|-------------------------------------------------------------------------
+*/
+void shw_sys_flt(void)
+{
+    BYTE flt;
+
+    if(sys_fault_code > SYS_FLT_UNKNOWN)
+        flt = SYS_FLT_UNKNOWN;
+    else
+        flt = sys_fault_code;
+    printf("\n*** Sys_Fault:%bd-%s  val:%d [%04Xh]", 
+        sys_fault_code, sys_fault_nam[flt], sys_fault_val, sys_fault_val);
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   CLEAR_FAULTS() - clear all system faults
+|
+|   This routine will attempt to clear all faults
+|-------------------------------------------------------------------------
+*/
+void clear_faults(void)
+{
+    BYTE ch;
+    
+    printf("\nClearing Faults");
+    for(ch=0; ch<NUM_DIB_CH; ch++)
+        dib_set_flt(ch, DEV_FLT_NONE, 0);
+    sys_set_flt(SYS_FLT_NONE, 0);
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SET_TDS_RUN() - set TDS RUN state
+|-------------------------------------------------------------------------
+*/
+void set_tds_run(BYTE run)
+{
+
+    if(run != tds_run_cmd){
+        tds_run_cmd = run;
+        shw_tds_run();
+    }
+}
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_TDS_RUN() - show TDS Run command
+|-------------------------------------------------------------------------
+*/
+void shw_tds_run(void)
+{
+    printf("\ntds_run: ");
+    shw_onoff(tds_run_cmd);
+}
+
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_LOCK_STAT() - show system LOCK status
+|-------------------------------------------------------------------------
+*/
+void shw_lock_stat(void)
+{
+    BYTE i;
+
+    shw_sys_lock();
+    printf("\nlock_enb[0-15]: ");
+    for(i=0; i<NUM_DIB_CH; i++)
+        printf("%bu, ", dib_stat[i].lock_enable);
+    printf("\nsys_lock[0-16]: ");
+    for(i=0; i<NUM_LOCK_CH; i++)
+        printf("%bu, ", sys_lock_ch[i]);
+    shw_tds_lock();
+}
+
+/*
+|-------------------------------------------------------------------------
+|   SHW_RUN_ENABLE() - show RUN_ENABLE state
+|-------------------------------------------------------------------------
+*/
+void shw_run_enable(void)
+{
+    printf("\nRun_Enable: ");
+    shw_onoff((BYTE)run_enable);
+}
+
+/* end ELCS.C */
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
